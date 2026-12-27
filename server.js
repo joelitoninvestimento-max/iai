@@ -118,7 +118,7 @@ function friendlyError(status, detail) {
   if (status === 404) {
     return {
       code: 'not_found',
-      message: `O provedor retornou 404: modelo "${''}" ou URL base incorretos.${clean ? ` Detalhe: ${clean}` : ''}`.replace('""', 'informado'),
+      message: `O provedor retornou 404: o modelo informado ou a URL base não existem nesse endpoint.${clean ? ` Detalhe: ${clean}` : ''}`,
     };
   }
   if (status === 429) {
