@@ -20,6 +20,7 @@ interface ChatMessage {
   error?: boolean;
   streaming?: boolean;
   tools?: ToolStep[];
+  notice?: string;
 }
 
 interface Conversation {
@@ -41,6 +42,7 @@ interface Settings {
 interface Health {
   configured: boolean;
   envKeyPresent: boolean;
+  freeMode?: boolean;
   provider: { baseUrl: string; model: string };
 }
 
@@ -188,7 +190,10 @@ export default function App() {
   const messages = activeConversation?.messages ?? [];
   const lastMessage = messages[messages.length - 1];
   const hasKey = Boolean(settings.apiKey.trim()) || Boolean(health?.envKeyPresent);
-  const activeModel = settings.model.trim() || health?.provider.model || DEFAULT_MODEL;
+  const usingFree = !hasKey && Boolean(health?.freeMode);
+  const activeModel = usingFree
+    ? health?.provider.model || 'openai-fast'
+    : settings.model.trim() || health?.provider.model || DEFAULT_MODEL;
 
   useEffect(() => {
     const el = scrollRef.current;
@@ -305,7 +310,7 @@ export default function App() {
               ? {
                   ...c,
                   messages: c.messages.map((m) =>
-                    m.id === assistantId ? { ...m, content: m.content + delta } : m,
+                    m.id === assistantId ? { ...m, content: m.content + delta, notice: undefined } : m,
                   ),
                 }
               : c,
@@ -341,6 +346,7 @@ export default function App() {
                       ? {
                           ...m,
                           streaming: false,
+                          notice: undefined,
                           tools: (m.tools ?? []).map((t) =>
                             t.status === 'running' ? { ...t, status: 'done' as const } : t,
                           ),
@@ -368,6 +374,21 @@ export default function App() {
         );
       };
 
+      const setNotice = (text: string) => {
+        setConversations((prev) =>
+          prev.map((c) =>
+            c.id === convId
+              ? {
+                  ...c,
+                  messages: c.messages.map((m) =>
+                    m.id === assistantId ? { ...m, notice: text } : m,
+                  ),
+                }
+              : c,
+          ),
+        );
+      };
+
       try {
         await streamChat(
           {
@@ -385,6 +406,7 @@ export default function App() {
             onDelta: appendDelta,
             onError: (_code, message) => finishWithError(message),
             onDone: () => finishOk(),
+            onNotice: setNotice,
             onToolCall: (call) => patchTools((steps) => [
               ...steps,
               { id: call.id || uid(), name: call.name, args: call.args, status: 'running', summary: '' },
@@ -528,14 +550,14 @@ export default function App() {
           </button>
         </header>
 
-        {!hasKey && (
+        {!hasKey && health?.freeMode && (
           <div className="banner">
             <span>
-              Sem chave de API configurada. Adicione <code>LLM_API_KEY</code> em Configurações →
-              Variáveis de ambiente ou cole sua chave no painel de configurações.
+              Modo gratuito automático: usando <code>{health.provider.model}</code> sem chave de API.
+              O provedor público limita a 1 resposta a cada 45s — o app espera e continua sozinho.
             </span>
             <button type="button" className="btn small primary" onClick={() => setSettingsOpen(true)}>
-              Abrir configurações
+              Usar provedor próprio
             </button>
           </div>
         )}
@@ -637,9 +659,11 @@ function MessageBubble({
         ) : (
           <span className="typing">
             {message.streaming
-              ? message.tools?.some((t) => t.status === 'running')
-                ? 'usando ferramenta…'
-                : 'pensando…'
+              ? message.notice
+                ? message.notice
+                : message.tools?.some((t) => t.status === 'running')
+                  ? 'usando ferramenta…'
+                  : 'pensando…'
               : ''}
           </span>
         )}
@@ -790,9 +814,11 @@ function SettingsModal({
               onChange={(event) => field('apiKey', event.target.value)}
             />
             <span className="field-hint">
-              Fica salva apenas neste navegador e é enviada só para o servidor deste app, que fala
-              com o provedor. Se <code>LLM_API_KEY</code> estiver nas variáveis de ambiente, pode
-              deixar em branco.
+              Opcional: sem chave, o app usa automaticamente o provedor público gratuito
+              (Pollinations, modelo <code>openai-fast</code>), que suporta todas as ferramentas e
+              espera sozinho quando o limite gratuito pede pausa. A chave fica salva apenas neste
+              navegador e é enviada só para o servidor deste app. Se <code>LLM_API_KEY</code> estiver
+              nas variáveis de ambiente, pode deixar em branco.
             </span>
           </label>
         </div>
