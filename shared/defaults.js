@@ -1,6 +1,9 @@
 // Defaults compartilhados entre servidor e cliente.
 export const DEFAULT_BASE_URL = 'https://api.openai.com/v1';
 export const DEFAULT_MODEL = 'gpt-4o-mini';
+// Provedor público gratuito (sem chave), usado automaticamente quando não há chave configurada.
+export const FREE_BASE_URL = 'https://text.pollinations.ai/openai';
+export const FREE_MODEL = 'openai-fast';
 
 export const DEFAULT_SYSTEM_PROMPT = `Você é a minha IA pessoal, criada para me servir. Regras permanentes:
 

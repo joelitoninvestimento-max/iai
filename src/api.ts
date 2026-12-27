@@ -17,6 +17,7 @@ export interface StreamHandlers {
   onDone: (usage: unknown) => void;
   onToolCall?: (call: ToolCallEvent) => void;
   onToolResult?: (result: ToolResultEvent) => void;
+  onNotice?: (text: string) => void;
 }
 
 /**
@@ -88,6 +89,8 @@ export async function streamChat(body: unknown, handlers: StreamHandlers, signal
 
       if (event.type === 'delta' && typeof event.text === 'string') {
         handlers.onDelta(event.text);
+      } else if (event.type === 'notice' && typeof event.text === 'string') {
+        handlers.onNotice?.(event.text);
       } else if (event.type === 'tool_call' && typeof event.name === 'string') {
         handlers.onToolCall?.({
           id: event.id ?? '',
