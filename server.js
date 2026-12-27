@@ -321,7 +321,8 @@ app.post('/api/chat', async (req, res) => {
     controller.abort();
   }, UPSTREAM_TIMEOUT_MS);
 
-  req.on('close', () => {
+  // Só cancela se o cliente desconectar de fato (response fechada sem terminar).
+  res.on('close', () => {
     if (!res.writableEnded) controller.abort();
   });
 
