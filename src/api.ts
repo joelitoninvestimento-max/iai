@@ -1,7 +1,22 @@
+export interface ToolCallEvent {
+  id: string;
+  name: string;
+  args: Record<string, unknown>;
+}
+
+export interface ToolResultEvent {
+  id: string;
+  name: string;
+  ok: boolean;
+  summary: string;
+}
+
 export interface StreamHandlers {
   onDelta: (text: string) => void;
   onError: (code: string, message: string) => void;
   onDone: (usage: unknown) => void;
+  onToolCall?: (call: ToolCallEvent) => void;
+  onToolResult?: (result: ToolResultEvent) => void;
 }
 
 /**
@@ -53,7 +68,18 @@ export async function streamChat(body: unknown, handlers: StreamHandlers, signal
       const data = line.slice(5).trim();
       if (!data) continue;
 
-      let event: { type?: string; text?: string; code?: string; message?: string; usage?: unknown };
+      let event: {
+        type?: string;
+        text?: string;
+        code?: string;
+        message?: string;
+        usage?: unknown;
+        id?: string;
+        name?: string;
+        args?: Record<string, unknown>;
+        ok?: boolean;
+        summary?: string;
+      };
       try {
         event = JSON.parse(data);
       } catch {
@@ -62,6 +88,19 @@ export async function streamChat(body: unknown, handlers: StreamHandlers, signal
 
       if (event.type === 'delta' && typeof event.text === 'string') {
         handlers.onDelta(event.text);
+      } else if (event.type === 'tool_call' && typeof event.name === 'string') {
+        handlers.onToolCall?.({
+          id: event.id ?? '',
+          name: event.name,
+          args: event.args && typeof event.args === 'object' ? event.args : {},
+        });
+      } else if (event.type === 'tool_result' && typeof event.name === 'string') {
+        handlers.onToolResult?.({
+          id: event.id ?? '',
+          name: event.name,
+          ok: event.ok !== false,
+          summary: typeof event.summary === 'string' ? event.summary : '',
+        });
       } else if (event.type === 'error') {
         handlers.onError(event.code ?? 'error', event.message ?? 'Erro desconhecido do servidor.');
         finished = true;

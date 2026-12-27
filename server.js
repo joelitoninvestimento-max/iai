@@ -3,6 +3,8 @@ import path from 'node:path';
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { DEFAULT_BASE_URL, DEFAULT_MODEL, DEFAULT_SYSTEM_PROMPT } from './shared/defaults.js';
+import { isPrivateHost } from './lib/net.js';
+import { TOOL_DEFINITIONS, TOOL_NAMES, executeTool, searchProvider } from './tools.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT ?? 3000);
@@ -11,6 +13,8 @@ const HOST = '0.0.0.0';
 const MAX_MESSAGES = 200;
 const MAX_MESSAGE_CHARS = 60000;
 const MAX_TOTAL_CHARS = 240000;
+const MAX_TOOL_ROUNDS = 6;
+const MAX_TOOL_RESULT_CHARS = 24000;
 const UPSTREAM_TIMEOUT_MS = Number(process.env.LLM_TIMEOUT_MS ?? 120000);
 const ALLOW_PRIVATE_UPSTREAM = process.env.ALLOW_PRIVATE_UPSTREAM === '1';
 
@@ -40,26 +44,6 @@ function str(value) {
 
 function normalizeBaseUrl(value) {
   return value.replace(/\/+$/, '');
-}
-
-function isPrivateHost(hostname) {
-  const h = hostname.toLowerCase().replace(/^\[|\]$/g, '');
-  if (h === 'localhost' || h.endsWith('.localhost') || h.endsWith('.local')) return true;
-  if (h === 'metadata.google.internal' || h === 'metadata') return true;
-  if (h === '::1' || h === '::' || h === '0.0.0.0' || h.startsWith('fc') || h.startsWith('fd') || h.startsWith('fe80')) return true;
-  const m = h.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
-  if (!m) return false;
-  const a = Number(m[1]);
-  const b = Number(m[2]);
-  return (
-    a === 10 ||
-    a === 127 ||
-    a === 0 ||
-    (a === 100 && b >= 64 && b <= 127) ||
-    (a === 169 && b === 254) ||
-    (a === 172 && b >= 16 && b <= 31) ||
-    (a === 192 && b === 168)
-  );
 }
 
 function validateBaseUrl(rawUrl) {
@@ -147,55 +131,84 @@ function extractText(content) {
   return '';
 }
 
-async function pipeUpstream(upstreamRes, res) {
+/**
+ * Lê a resposta do provedor (SSE ou JSON) e devolve o texto parcial e as chamadas
+ * de ferramentas acumuladas. Deltas de texto são reenviados ao cliente na hora.
+ */
+async function consumeRound(upstreamRes, res) {
   const contentType = upstreamRes.headers.get('content-type') || '';
+  let content = '';
+  let usage = null;
+  const toolCalls = [];
+
+  const pushToolCall = (tc) => {
+    if (!tc || typeof tc !== 'object') return;
+    const idx = Number.isInteger(tc.index) ? tc.index : toolCalls.length;
+    while (toolCalls.length <= idx) toolCalls.push({ id: '', name: '', arguments: '' });
+    const entry = toolCalls[idx];
+    if (typeof tc.id === 'string' && tc.id) entry.id = tc.id;
+    const fn = tc.function ?? {};
+    if (typeof fn.name === 'string') entry.name += fn.name;
+    if (typeof fn.arguments === 'string') entry.arguments += fn.arguments;
+    else if (fn.arguments && typeof fn.arguments === 'object') entry.arguments += JSON.stringify(fn.arguments);
+  };
 
   if (!contentType.includes('text/event-stream')) {
-    // Alguns provedores respondem JSON mesmo com stream=true.
+    // Alguns provedores respondem JSON direto mesmo com stream=true.
     const raw = await upstreamRes.text();
-    let content = '';
-    let usage = null;
+    let json;
     try {
-      const json = JSON.parse(raw);
-      if (json?.error) {
-        sseSend(res, {
-          type: 'error',
+      json = JSON.parse(raw);
+    } catch {
+      return { error: { code: 'provider_error', message: 'Resposta inesperada do provedor (não foi JSON nem SSE).' } };
+    }
+    if (json?.error) {
+      return {
+        error: {
           code: 'provider_error',
           message: `Erro do provedor: ${extractText(json.error.message) || 'resposta inválida'}`,
-        });
-        res.end();
-        return;
-      }
-      content = extractText(json?.choices?.[0]?.message?.content ?? json?.choices?.[0]?.text);
-      usage = json?.usage ?? null;
-    } catch {
-      sseSend(res, {
-        type: 'error',
-        code: 'provider_error',
-        message: 'Resposta inesperada do provedor (não foi JSON nem SSE).',
-      });
-      res.end();
-      return;
+        },
+      };
     }
+    const message = json?.choices?.[0]?.message ?? {};
+    content = extractText(message.content ?? json?.choices?.[0]?.text);
+    usage = json?.usage ?? null;
+    if (Array.isArray(message.tool_calls)) for (const tc of message.tool_calls) pushToolCall(tc);
     if (content) sseSend(res, { type: 'delta', text: content });
-    sseSend(res, { type: 'done', usage });
-    res.end();
-    return;
+    return { content, toolCalls: toolCalls.filter((t) => t.name), usage };
   }
 
   const decoder = new TextDecoder();
   let buffer = '';
-  let usage = null;
   let done = false;
+  let rowError = null;
+
+  const handleJson = (json) => {
+    if (json?.error) {
+      rowError = {
+        code: 'provider_error',
+        message: `Erro do provedor: ${extractText(json.error.message) || 'desconhecido'}`,
+      };
+      return;
+    }
+    const choice = json?.choices?.[0];
+    const delta = choice?.delta ?? choice?.message ?? {};
+    const text = extractText(delta.content);
+    if (text) {
+      content += text;
+      sseSend(res, { type: 'delta', text });
+    }
+    if (Array.isArray(delta.tool_calls)) for (const tc of delta.tool_calls) pushToolCall(tc);
+    if (json?.usage) usage = json.usage;
+  };
 
   for await (const chunk of upstreamRes.body) {
     buffer += decoder.decode(chunk, { stream: true });
-    let newlineIndex;
-    while ((newlineIndex = buffer.indexOf('\n')) >= 0) {
-      const line = buffer.slice(0, newlineIndex).trim();
-      buffer = buffer.slice(newlineIndex + 1);
-      if (!line || line.startsWith(':')) continue;
-      if (!line.startsWith('data:')) continue;
+    let nl;
+    while ((nl = buffer.indexOf('\n')) >= 0) {
+      const line = buffer.slice(0, nl).trim();
+      buffer = buffer.slice(nl + 1);
+      if (!line || line.startsWith(':') || !line.startsWith('data:')) continue;
       const data = line.slice(5).trim();
       if (!data) continue;
       if (data === '[DONE]') {
@@ -208,40 +221,25 @@ async function pipeUpstream(upstreamRes, res) {
       } catch {
         continue;
       }
-      if (json?.error) {
-        sseSend(res, {
-          type: 'error',
-          code: 'provider_error',
-          message: `Erro do provedor: ${extractText(json.error.message) || 'desconhecido'}`,
-        });
-        res.end();
-        return;
-      }
-      const choice = json?.choices?.[0];
-      const text = extractText(choice?.delta?.content ?? choice?.message?.content);
-      if (text) sseSend(res, { type: 'delta', text });
-      if (json?.usage) usage = json.usage;
+      handleJson(json);
+      if (rowError) return { error: rowError };
     }
     if (done) break;
   }
 
   if (!done && buffer.trim().startsWith('data:')) {
-    // último evento sem quebra de linha final
     const data = buffer.trim().slice(5).trim();
     if (data && data !== '[DONE]') {
       try {
-        const json = JSON.parse(data);
-        const text = extractText(json?.choices?.[0]?.delta?.content ?? json?.choices?.[0]?.message?.content);
-        if (text) sseSend(res, { type: 'delta', text });
-        if (json?.usage) usage = json.usage;
+        handleJson(JSON.parse(data));
+        if (rowError) return { error: rowError };
       } catch {
         /* ignora */
       }
     }
   }
 
-  sseSend(res, { type: 'done', usage });
-  res.end();
+  return { content, toolCalls: toolCalls.filter((t) => t.name), usage };
 }
 
 app.get('/api/health', (req, res) => {
@@ -254,7 +252,13 @@ app.get('/api/health', (req, res) => {
       baseUrl: normalizeBaseUrl(envValue('LLM_BASE_URL') || DEFAULT_BASE_URL),
       model: envValue('LLM_MODEL') || DEFAULT_MODEL,
     },
-    limits: { maxMessages: MAX_MESSAGES, maxMessageChars: MAX_MESSAGE_CHARS },
+    tools: TOOL_NAMES,
+    searchProvider: searchProvider(),
+    limits: {
+      maxMessages: MAX_MESSAGES,
+      maxMessageChars: MAX_MESSAGE_CHARS,
+      maxToolRounds: MAX_TOOL_ROUNDS,
+    },
   });
 });
 
@@ -291,6 +295,8 @@ app.post('/api/chat', async (req, res) => {
 
   const cfg = resolveConfig(body.settings);
   const baseUrlCheck = validateBaseUrl(cfg.baseUrlRaw);
+  const settingsObj = body.settings && typeof body.settings === 'object' ? body.settings : {};
+  let toolsEnabled = settingsObj.tools !== false;
 
   startSse(res);
 
@@ -310,74 +316,92 @@ app.post('/api/chat', async (req, res) => {
     return;
   }
 
-  const upstreamMessages = [{ role: 'system', content: cfg.systemPrompt }, ...history];
-  const payload = { model: cfg.model, messages: upstreamMessages, stream: true };
-  if (cfg.temperature !== null) payload.temperature = cfg.temperature;
-
-  const controller = new AbortController();
-  let timedOut = false;
-  const connectTimer = setTimeout(() => {
-    timedOut = true;
-    controller.abort();
-  }, UPSTREAM_TIMEOUT_MS);
+  const messages = [{ role: 'system', content: cfg.systemPrompt }, ...history];
+  const usedTools = [];
+  let lastUsage = null;
+  let currentController = null;
 
   // Só cancela se o cliente desconectar de fato (response fechada sem terminar).
   res.on('close', () => {
-    if (!res.writableEnded) controller.abort();
+    if (!res.writableEnded) currentController?.abort();
   });
 
-  let upstreamRes;
-  try {
-    upstreamRes = await fetch(`${baseUrlCheck.url}/chat/completions`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${cfg.apiKey}`,
-      },
-      body: JSON.stringify(payload),
-      signal: controller.signal,
-    });
-  } catch (error) {
-    clearTimeout(connectTimer);
+  for (let round = 0; round <= MAX_TOOL_ROUNDS; round += 1) {
     if (res.writableEnded || res.destroyed) return;
-    const aborted = error?.name === 'AbortError';
-    sseSend(res, {
-      type: 'error',
-      code: aborted ? (timedOut ? 'timeout' : 'aborted') : 'network',
-      message: aborted
-        ? timedOut
-          ? 'O provedor não respondeu a tempo. Tente novamente.'
-          : 'Requisição cancelada.'
-        : `Não foi possível conectar ao provedor em ${baseUrlCheck.url}. Confira a URL base e a internet do servidor.`,
-    });
-    res.end();
-    return;
-  }
-  clearTimeout(connectTimer);
 
-  if (!upstreamRes.ok) {
-    let detail = '';
-    try {
-      const raw = await upstreamRes.text();
-      try {
-        const json = JSON.parse(raw);
-        detail = json?.error?.message || json?.message || raw;
-      } catch {
-        detail = raw;
-      }
-    } catch {
-      /* ignora */
+    const offerTools = toolsEnabled && round < MAX_TOOL_ROUNDS;
+    const payload = { model: cfg.model, messages, stream: true };
+    if (cfg.temperature !== null) payload.temperature = cfg.temperature;
+    if (offerTools) {
+      payload.tools = TOOL_DEFINITIONS;
+      payload.tool_choice = 'auto';
     }
-    const friendly = friendlyError(upstreamRes.status, detail);
-    sseSend(res, { type: 'error', code: friendly.code, message: friendly.message });
-    res.end();
-    return;
-  }
 
-  try {
-    await pipeUpstream(upstreamRes, res);
-  } catch (error) {
-    if (!res.writableEnded && !res.destroyed) {
+    currentController = new AbortController();
+    let timedOut = false;
+    const connectTimer = setTimeout(() => {
+      timedOut = true;
+      currentController.abort();
+    }, UPSTREAM_TIMEOUT_MS);
+
+    let upstreamRes;
+    try {
+      upstreamRes = await fetch(`${baseUrlCheck.url}/chat/completions`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${cfg.apiKey}`,
+        },
+        body: JSON.stringify(payload),
+        signal: currentController.signal,
+      });
+    } catch (error) {
+      clearTimeout(connectTimer);
+      if (res.writableEnded || res.destroyed) return;
+      const aborted = error?.name === 'AbortError';
+      sseSend(res, {
+        type: 'error',
+        code: aborted ? (timedOut ? 'timeout' : 'aborted') : 'network',
+        message: aborted
+          ? timedOut
+            ? 'O provedor não respondeu a tempo. Tente novamente.'
+            : 'Requisição cancelada.'
+          : `Não foi possível conectar ao provedor em ${baseUrlCheck.url}. Confira a URL base e a internet do servidor.`,
+      });
+      res.end();
+      return;
+    }
+    clearTimeout(connectTimer);
+
+    if (!upstreamRes.ok) {
+      let detail = '';
+      try {
+        const raw = await upstreamRes.text();
+        try {
+          const json = JSON.parse(raw);
+          detail = json?.error?.message || json?.message || raw;
+        } catch {
+          detail = raw;
+        }
+      } catch {
+        /* ignora */
+      }
+      // Provedor sem suporte a function calling: tenta de novo sem ferramentas.
+      if (offerTools && upstreamRes.status === 400 && /tool|function[_\s-]?call/i.test(String(detail))) {
+        toolsEnabled = false;
+        continue;
+      }
+      const friendly = friendlyError(upstreamRes.status, detail);
+      sseSend(res, { type: 'error', code: friendly.code, message: friendly.message });
+      res.end();
+      return;
+    }
+
+    let roundResult;
+    try {
+      roundResult = await consumeRound(upstreamRes, res);
+    } catch (error) {
+      if (res.writableEnded || res.destroyed) return;
       const aborted = error?.name === 'AbortError';
       sseSend(res, {
         type: 'error',
@@ -385,8 +409,59 @@ app.post('/api/chat', async (req, res) => {
         message: aborted ? 'Conexão interrompida.' : 'A conexão com o provedor caiu durante a resposta.',
       });
       res.end();
+      return;
+    }
+
+    if (roundResult.error) {
+      sseSend(res, { type: 'error', ...roundResult.error });
+      res.end();
+      return;
+    }
+
+    if (roundResult.usage) lastUsage = roundResult.usage;
+    const calls = roundResult.toolCalls ?? [];
+    if (calls.length === 0) break;
+
+    messages.push({
+      role: 'assistant',
+      content: roundResult.content || null,
+      tool_calls: calls.map((call, index) => ({
+        id: call.id || `call_${round}_${index}`,
+        type: 'function',
+        function: { name: call.name, arguments: call.arguments || '{}' },
+      })),
+    });
+
+    for (let index = 0; index < calls.length; index += 1) {
+      if (res.writableEnded || res.destroyed) return;
+      const call = calls[index];
+      const id = call.id || `call_${round}_${index}`;
+      let args = {};
+      let argError = '';
+      try {
+        args = call.arguments && call.arguments.trim() ? JSON.parse(call.arguments) : {};
+      } catch {
+        argError = 'Argumentos inválidos (JSON malformado).';
+      }
+      const safeArgs = args && typeof args === 'object' && !Array.isArray(args) ? args : {};
+      sseSend(res, { type: 'tool_call', id, name: call.name, args: safeArgs });
+
+      const result = argError
+        ? { ok: false, content: `ERRO: ${argError}`, summary: argError }
+        : await executeTool(call.name, safeArgs, { signal: currentController?.signal });
+
+      usedTools.push(call.name);
+      sseSend(res, { type: 'tool_result', id, name: call.name, ok: result.ok !== false, summary: result.summary || '' });
+      messages.push({
+        role: 'tool',
+        tool_call_id: id,
+        content: (result.content || '').slice(0, MAX_TOOL_RESULT_CHARS) || '(sem saída)',
+      });
     }
   }
+
+  sseSend(res, { type: 'done', usage: lastUsage, tools: usedTools });
+  res.end();
 });
 
 const distDir = path.join(__dirname, 'dist');
