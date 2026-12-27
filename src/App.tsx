@@ -5,12 +5,21 @@ import { streamChat } from './api';
 
 type Role = 'user' | 'assistant';
 
+interface ToolStep {
+  id: string;
+  name: string;
+  args?: Record<string, unknown>;
+  status: 'running' | 'done' | 'error';
+  summary?: string;
+}
+
 interface ChatMessage {
   id: string;
   role: Role;
   content: string;
   error?: boolean;
   streaming?: boolean;
+  tools?: ToolStep[];
 }
 
 interface Conversation {
@@ -26,6 +35,7 @@ interface Settings {
   baseUrl: string;
   apiKey: string;
   temperature: number;
+  tools: boolean;
 }
 
 interface Health {
@@ -44,14 +54,23 @@ const defaultSettings: Settings = {
   baseUrl: DEFAULT_BASE_URL,
   apiKey: '',
   temperature: 0.7,
+  tools: true,
 };
 
 const SUGGESTIONS = [
+  'Pesquisa na web o preço atual do dólar e me diz em reais com detalhe.',
   'Me explica o que esse erro significa e manda o fix pronto.',
-  'Escreve uma resposta direta e seca para essa mensagem que colei aqui.',
-  'Monta um plano de ação de 5 passos para eu resolver isso hoje.',
-  'Reescreve esse texto de forma mais curta e afiada.',
+  'Baixa o JSON de https://api.github.com/repos/nodejs/node e me diz a última versão publicada.',
+  'Calcula 17% de 4.380 e me mostra o resultado.',
 ];
+
+const TOOL_LABELS: Record<string, string> = {
+  web_search: 'Busca web',
+  http_request: 'HTTP',
+  run_javascript: 'JavaScript',
+  calculate: 'Cálculo',
+  current_time: 'Data/hora',
+};
 
 function uid(): string {
   return `${Math.random().toString(36).slice(2, 10)}${Date.now().toString(36)}`;
@@ -74,6 +93,7 @@ function loadSettings(): Settings {
         typeof parsed.temperature === 'number' && parsed.temperature >= 0 && parsed.temperature <= 2
           ? parsed.temperature
           : defaultSettings.temperature,
+      tools: parsed.tools !== false,
     };
   } catch {
     return { ...defaultSettings };
@@ -100,6 +120,17 @@ function loadConversations(): Conversation[] {
             content: typeof m.content === 'string' ? m.content : '',
             error: m.error === true,
             streaming: false,
+            tools: Array.isArray(m.tools)
+              ? m.tools
+                  .filter((t) => t && typeof t.id === 'string' && typeof t.name === 'string')
+                  .map((t) => ({
+                    id: t.id,
+                    name: t.name,
+                    args: t.args && typeof t.args === 'object' && !Array.isArray(t.args) ? t.args : {},
+                    status: t.status === 'error' ? ('error' as const) : ('done' as const),
+                    summary: typeof t.summary === 'string' ? t.summary : '',
+                  }))
+              : [],
           })),
       }));
   } catch {
@@ -163,7 +194,7 @@ export default function App() {
     const el = scrollRef.current;
     if (!el) return;
     el.scrollTop = el.scrollHeight;
-  }, [activeId, lastMessage?.content, messages.length]);
+  }, [activeId, lastMessage?.content, lastMessage?.tools?.length, messages.length]);
 
   useEffect(() => {
     const textarea = textareaRef.current;
@@ -243,6 +274,7 @@ export default function App() {
         role: 'assistant',
         content: '',
         streaming: true,
+        tools: [],
       };
 
       setDraft('');
@@ -305,7 +337,30 @@ export default function App() {
               ? {
                   ...c,
                   messages: c.messages.map((m) =>
-                    m.id === assistantId ? { ...m, streaming: false } : m,
+                    m.id === assistantId
+                      ? {
+                          ...m,
+                          streaming: false,
+                          tools: (m.tools ?? []).map((t) =>
+                            t.status === 'running' ? { ...t, status: 'done' as const } : t,
+                          ),
+                        }
+                      : m,
+                  ),
+                }
+              : c,
+          ),
+        );
+      };
+
+      const patchTools = (updater: (steps: ToolStep[]) => ToolStep[]) => {
+        setConversations((prev) =>
+          prev.map((c) =>
+            c.id === convId
+              ? {
+                  ...c,
+                  messages: c.messages.map((m) =>
+                    m.id === assistantId ? { ...m, tools: updater(m.tools ?? []) } : m,
                   ),
                 }
               : c,
@@ -323,12 +378,28 @@ export default function App() {
               baseUrl: s.baseUrl.trim(),
               apiKey: s.apiKey.trim(),
               temperature: s.temperature,
+              tools: s.tools,
             },
           },
           {
             onDelta: appendDelta,
             onError: (_code, message) => finishWithError(message),
             onDone: () => finishOk(),
+            onToolCall: (call) => patchTools((steps) => [
+              ...steps,
+              { id: call.id || uid(), name: call.name, args: call.args, status: 'running', summary: '' },
+            ]),
+            onToolResult: (result) => patchTools((steps) => {
+              let matched = false;
+              const next = steps.map((step) => {
+                if (!matched && step.id === result.id) {
+                  matched = true;
+                  return { ...step, status: result.ok ? ('done' as const) : ('error' as const), summary: result.summary };
+                }
+                return step;
+              });
+              return next;
+            }),
           },
           controller.signal,
         );
@@ -376,6 +447,7 @@ export default function App() {
       baseUrl: next.baseUrl.trim() || DEFAULT_BASE_URL,
       apiKey: next.apiKey.trim(),
       temperature: next.temperature,
+      tools: next.tools !== false,
     });
   }, []);
 
@@ -550,13 +622,26 @@ function MessageBubble({
   return (
     <div className={`msg ${isUser ? 'user' : 'assistant'} ${message.error ? 'error' : ''}`}>
       <div className="msg-role">{isUser ? 'Você' : 'IAI'}</div>
+      {!isUser && message.tools && message.tools.length > 0 && (
+        <div className="tool-steps">
+          {message.tools.map((step) => (
+            <ToolStepView key={step.id} step={step} />
+          ))}
+        </div>
+      )}
       <div className="msg-body">
         {isUser ? (
           <p className="plain">{message.content}</p>
         ) : message.content ? (
           <div className="md">{renderMarkdown(message.content)}</div>
         ) : (
-          <span className="typing">{message.streaming ? 'pensando…' : ''}</span>
+          <span className="typing">
+            {message.streaming
+              ? message.tools?.some((t) => t.status === 'running')
+                ? 'usando ferramenta…'
+                : 'pensando…'
+              : ''}
+          </span>
         )}
         {message.streaming && message.content ? <span className="caret">▍</span> : null}
       </div>
@@ -565,6 +650,28 @@ function MessageBubble({
           copiar
         </button>
       )}
+    </div>
+  );
+}
+
+function previewArgs(args?: Record<string, unknown>): string {
+  if (!args) return '';
+  const keys = Object.keys(args);
+  if (keys.length === 0) return '';
+  const value = args[keys[0]];
+  const text = typeof value === 'string' ? value : JSON.stringify(value);
+  return text.length > 90 ? `${text.slice(0, 90)}…` : text;
+}
+
+function ToolStepView({ step }: { step: ToolStep }) {
+  const icon = step.status === 'running' ? '…' : step.status === 'error' ? '✗' : '✓';
+  const argsText = previewArgs(step.args);
+  return (
+    <div className={`tool-step ${step.status}`} title={step.summary || ''}>
+      <span className="tool-icon">{icon}</span>
+      <span className="tool-name">{TOOL_LABELS[step.name] ?? step.name}</span>
+      {argsText && <span className="tool-args">{argsText}</span>}
+      {step.summary && <span className="tool-summary">{step.summary}</span>}
     </div>
   );
 }
@@ -644,6 +751,21 @@ function SettingsModal({
               />
             </label>
           </div>
+
+          <label className="field toggle-field">
+            <input
+              type="checkbox"
+              checked={draft.tools}
+              onChange={(event) => field('tools', event.target.checked)}
+            />
+            <span>
+              <span className="field-label">Ferramentas da IA</span>
+              <span className="field-hint">
+                Liga as ferramentas do servidor: busca web, requisição HTTP, execução de JavaScript,
+                calculadora e data/hora. A IA escolhe e executa sozinha, inclusive em sequência.
+              </span>
+            </span>
+          </label>
 
           <label className="field">
             <span className="field-label">URL base do provedor (compatível com OpenAI)</span>
