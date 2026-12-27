@@ -2,7 +2,13 @@ import express from 'express';
 import path from 'node:path';
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { DEFAULT_BASE_URL, DEFAULT_MODEL, DEFAULT_SYSTEM_PROMPT } from './shared/defaults.js';
+import {
+  DEFAULT_BASE_URL,
+  DEFAULT_MODEL,
+  DEFAULT_SYSTEM_PROMPT,
+  FREE_BASE_URL,
+  FREE_MODEL,
+} from './shared/defaults.js';
 import { isPrivateHost } from './lib/net.js';
 import { TOOL_DEFINITIONS, TOOL_NAMES, executeTool, searchProvider } from './tools.js';
 
@@ -14,6 +20,9 @@ const MAX_MESSAGES = 200;
 const MAX_MESSAGE_CHARS = 60000;
 const MAX_TOTAL_CHARS = 240000;
 const MAX_TOOL_ROUNDS = 6;
+// Esperas automáticas no limite do provedor público gratuito (1 resposta/45s por rede).
+const MAX_FREE_WAITS = 3;
+const FREE_REFERRER = 'iai-app';
 const MAX_TOOL_RESULT_CHARS = 24000;
 const UPSTREAM_TIMEOUT_MS = Number(process.env.LLM_TIMEOUT_MS ?? 120000);
 const ALLOW_PRIVATE_UPSTREAM = process.env.ALLOW_PRIVATE_UPSTREAM === '1';
@@ -63,18 +72,61 @@ function validateBaseUrl(rawUrl) {
   return { url: normalizeBaseUrl(parsed.toString()) };
 }
 
+function resolveFreeMode(settings) {
+  const s = settings && typeof settings === 'object' ? settings : {};
+  const hasKey = Boolean(str(s.apiKey) || envValue('LLM_API_KEY') || envValue('OPENAI_API_KEY'));
+  if (hasKey) return false;
+  if (envValue('LLM_FREE_DISABLE') === '1') return false;
+  // Provedor próprio informado pelo usuário/ambiente (mesmo sem chave) desliga o modo gratuito.
+  if (str(s.baseUrl) || envValue('LLM_BASE_URL')) return false;
+  return true;
+}
+
 function resolveConfig(settings) {
   const s = settings && typeof settings === 'object' ? settings : {};
   const apiKey = str(s.apiKey) || envValue('LLM_API_KEY') || envValue('OPENAI_API_KEY');
-  const baseUrlRaw = str(s.baseUrl) || envValue('LLM_BASE_URL') || DEFAULT_BASE_URL;
-  const model = str(s.model) || envValue('LLM_MODEL') || DEFAULT_MODEL;
+  const freeMode = resolveFreeMode(settings);
+  const baseUrlRaw = freeMode
+    ? envValue('LLM_FREE_BASE_URL') || FREE_BASE_URL
+    : str(s.baseUrl) || envValue('LLM_BASE_URL') || DEFAULT_BASE_URL;
+  const model = freeMode
+    ? envValue('LLM_FREE_MODEL') || FREE_MODEL
+    : str(s.model) || envValue('LLM_MODEL') || DEFAULT_MODEL;
   const systemPrompt = str(s.systemPrompt) || DEFAULT_SYSTEM_PROMPT;
   const tempValue = s.temperature;
   const temperature =
     typeof tempValue === 'number' && Number.isFinite(tempValue) && tempValue >= 0 && tempValue <= 2
       ? tempValue
       : null;
-  return { apiKey, baseUrlRaw, model, systemPrompt, temperature };
+  return { apiKey, baseUrlRaw, model, systemPrompt, temperature, freeMode };
+}
+
+/** Descobre quantos segundos o provedor pede para esperar ("Retry after 42s"). */
+function parseRetrySeconds(detail, header) {
+  const fromHeader = Number(header);
+  if (Number.isFinite(fromHeader) && fromHeader > 0) return Math.min(Math.ceil(fromHeader), 90);
+  const match = /retry after\s+(\d+(?:\.\d+)?)\s*s/i.exec(String(detail || ''));
+  if (match) return Math.min(Math.ceil(Number(match[1])), 90);
+  return null;
+}
+
+/** Espera cancelável: termina antes se o cliente desconectar. */
+function sleepFor(ms, res) {
+  return new Promise((resolve) => {
+    if (res.writableEnded || res.destroyed) {
+      resolve();
+      return;
+    }
+    const timer = setTimeout(() => {
+      res.off('close', onClose);
+      resolve();
+    }, ms);
+    const onClose = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    res.on('close', onClose);
+  });
 }
 
 function sseSend(res, payload) {
@@ -105,10 +157,10 @@ function friendlyError(status, detail) {
       message: `O provedor retornou 404: o modelo informado ou a URL base não existem nesse endpoint.${clean ? ` Detalhe: ${clean}` : ''}`,
     };
   }
-  if (status === 429) {
+  if (status === 402 || status === 429) {
     return {
       code: 'rate_limit',
-      message: `O provedor limitou as requisições ou a cota acabou (HTTP 429).${clean ? ` Detalhe: ${clean}` : ''}`,
+      message: `O provedor limitou as requisições, a cota acabou ou o modelo é pago (HTTP ${status}).${clean ? ` Detalhe: ${clean}` : ''}`,
     };
   }
   if (status >= 500) {
@@ -244,14 +296,21 @@ async function consumeRound(upstreamRes, res) {
 
 app.get('/api/health', (req, res) => {
   const envKeyPresent = Boolean(envValue('LLM_API_KEY') || envValue('OPENAI_API_KEY'));
+  const freeMode = resolveFreeMode(null);
+  const provider = {
+    baseUrl: normalizeBaseUrl(
+      freeMode ? envValue('LLM_FREE_BASE_URL') || FREE_BASE_URL : envValue('LLM_BASE_URL') || DEFAULT_BASE_URL,
+    ),
+    model: freeMode
+      ? envValue('LLM_FREE_MODEL') || FREE_MODEL
+      : envValue('LLM_MODEL') || DEFAULT_MODEL,
+  };
   res.json({
     ok: true,
-    configured: envKeyPresent,
+    configured: envKeyPresent || freeMode,
     envKeyPresent,
-    provider: {
-      baseUrl: normalizeBaseUrl(envValue('LLM_BASE_URL') || DEFAULT_BASE_URL),
-      model: envValue('LLM_MODEL') || DEFAULT_MODEL,
-    },
+    freeMode,
+    provider,
     tools: TOOL_NAMES,
     searchProvider: searchProvider(),
     limits: {
@@ -300,21 +359,18 @@ app.post('/api/chat', async (req, res) => {
 
   startSse(res);
 
-  if (!cfg.apiKey) {
-    sseSend(res, {
-      type: 'error',
-      code: 'missing_key',
-      message:
-        'Nenhuma chave de API configurada. Adicione LLM_API_KEY em Configurações → Variáveis de ambiente ou cole sua chave no painel de configurações do app.',
-    });
-    res.end();
-    return;
-  }
   if (baseUrlCheck.error) {
     sseSend(res, { type: 'error', code: 'bad_base_url', message: baseUrlCheck.error });
     res.end();
     return;
   }
+
+  // No modo gratuito o provedor público não usa Authorization e aceita ?referrer para liberar o acesso.
+  const maxRounds = cfg.freeMode ? 4 : MAX_TOOL_ROUNDS;
+  const endpoint = new URL(`${baseUrlCheck.url}/chat/completions`);
+  if (cfg.freeMode) endpoint.searchParams.set('referrer', FREE_REFERRER);
+  const upstreamHeaders = { 'Content-Type': 'application/json' };
+  if (cfg.apiKey) upstreamHeaders.Authorization = `Bearer ${cfg.apiKey}`;
 
   const messages = [{ role: 'system', content: cfg.systemPrompt }, ...history];
   const usedTools = [];
@@ -326,10 +382,10 @@ app.post('/api/chat', async (req, res) => {
     if (!res.writableEnded) currentController?.abort();
   });
 
-  for (let round = 0; round <= MAX_TOOL_ROUNDS; round += 1) {
+  for (let round = 0; round <= maxRounds; round += 1) {
     if (res.writableEnded || res.destroyed) return;
 
-    const offerTools = toolsEnabled && round < MAX_TOOL_ROUNDS;
+    const offerTools = toolsEnabled && round < maxRounds;
     const payload = { model: cfg.model, messages, stream: true };
     if (cfg.temperature !== null) payload.temperature = cfg.temperature;
     if (offerTools) {
@@ -337,61 +393,88 @@ app.post('/api/chat', async (req, res) => {
       payload.tool_choice = 'auto';
     }
 
-    currentController = new AbortController();
-    let timedOut = false;
-    const connectTimer = setTimeout(() => {
-      timedOut = true;
-      currentController.abort();
-    }, UPSTREAM_TIMEOUT_MS);
+    let upstreamRes = null;
+    let failureStatus = 0;
+    let failureDetail = '';
 
-    let upstreamRes;
-    try {
-      upstreamRes = await fetch(`${baseUrlCheck.url}/chat/completions`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${cfg.apiKey}`,
-        },
-        body: JSON.stringify(payload),
-        signal: currentController.signal,
-      });
-    } catch (error) {
-      clearTimeout(connectTimer);
-      if (res.writableEnded || res.destroyed) return;
-      const aborted = error?.name === 'AbortError';
-      sseSend(res, {
-        type: 'error',
-        code: aborted ? (timedOut ? 'timeout' : 'aborted') : 'network',
-        message: aborted
-          ? timedOut
-            ? 'O provedor não respondeu a tempo. Tente novamente.'
-            : 'Requisição cancelada.'
-          : `Não foi possível conectar ao provedor em ${baseUrlCheck.url}. Confira a URL base e a internet do servidor.`,
-      });
-      res.end();
-      return;
-    }
-    clearTimeout(connectTimer);
+    for (let attempt = 0; attempt <= MAX_FREE_WAITS; attempt += 1) {
+      currentController = new AbortController();
+      let timedOut = false;
+      const connectTimer = setTimeout(() => {
+        timedOut = true;
+        currentController.abort();
+      }, UPSTREAM_TIMEOUT_MS);
 
-    if (!upstreamRes.ok) {
-      let detail = '';
       try {
-        const raw = await upstreamRes.text();
-        try {
-          const json = JSON.parse(raw);
-          detail = json?.error?.message || json?.message || raw;
-        } catch {
-          detail = raw;
-        }
+        upstreamRes = await fetch(endpoint, {
+          method: 'POST',
+          headers: upstreamHeaders,
+          body: JSON.stringify(payload),
+          signal: currentController.signal,
+        });
+      } catch (error) {
+        clearTimeout(connectTimer);
+        if (res.writableEnded || res.destroyed) return;
+        const aborted = error?.name === 'AbortError';
+        sseSend(res, {
+          type: 'error',
+          code: aborted ? (timedOut ? 'timeout' : 'aborted') : 'network',
+          message: aborted
+            ? timedOut
+              ? 'O provedor não respondeu a tempo. Tente novamente.'
+              : 'Requisição cancelada.'
+            : `Não foi possível conectar ao provedor em ${baseUrlCheck.url}. Confira a URL base e a internet do servidor.`,
+        });
+        res.end();
+        return;
+      }
+      clearTimeout(connectTimer);
+
+      if (upstreamRes.ok) {
+        failureDetail = '';
+        break;
+      }
+
+      failureStatus = upstreamRes.status;
+      let raw = '';
+      try {
+        raw = await upstreamRes.text();
       } catch {
         /* ignora */
       }
+      try {
+        const json = JSON.parse(raw);
+        failureDetail = json?.error?.message || json?.message || raw;
+      } catch {
+        failureDetail = raw;
+      }
+
+      // Limite do plano gratuito (ex.: "Free limit reached: 1 reply every 45 seconds"): espera e repete sozinho.
+      const retrySec = parseRetrySeconds(failureDetail, upstreamRes.headers.get('retry-after'));
+      const limitHit =
+        /free[_\s-]?limit|retry after\s+\d+\s*s/i.test(String(failureDetail)) ||
+        (upstreamRes.status === 429 && !/credit|balance|billing/i.test(String(failureDetail)));
+      if (limitHit && attempt < MAX_FREE_WAITS) {
+        const waitSec = Math.max(1, Math.min(retrySec ?? (cfg.freeMode ? 45 : 15), 75));
+        sseSend(res, {
+          type: 'notice',
+          text: `O provedor público gratuito pediu pausa. Aguardando ${waitSec}s e continuando automaticamente…`,
+        });
+        await sleepFor(waitSec * 1000 + 1000, res);
+        if (res.writableEnded || res.destroyed) return;
+        continue;
+      }
+      break;
+    }
+
+    if (!upstreamRes || !upstreamRes.ok) {
+      const detail = failureDetail;
       // Provedor sem suporte a function calling: tenta de novo sem ferramentas.
-      if (offerTools && upstreamRes.status === 400 && /tool|function[_\s-]?call/i.test(String(detail))) {
+      if (offerTools && failureStatus === 400 && /tool|function[_\s-]?call/i.test(String(detail))) {
         toolsEnabled = false;
         continue;
       }
-      const friendly = friendlyError(upstreamRes.status, detail);
+      const friendly = friendlyError(failureStatus, detail);
       sseSend(res, { type: 'error', code: friendly.code, message: friendly.message });
       res.end();
       return;
