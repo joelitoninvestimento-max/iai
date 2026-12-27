@@ -22,8 +22,52 @@ function check(name, condition, extra = '') {
 let lastPayload = null;
 let lastAuth = null;
 let mockMode = 'stream';
+const payloadLog = [];
+
+function sseHead(res) {
+  res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
+}
+
+function sseData(res, obj) {
+  res.write(`data: ${JSON.stringify(obj)}\n\n`);
+}
+
+function sendToolCalls(res, calls) {
+  sseHead(res);
+  calls.forEach((call, i) => {
+    const args = JSON.stringify(call.arguments ?? {});
+    sseData(res, {
+      choices: [{ delta: { tool_calls: [{ index: i, id: call.id, type: 'function', function: { name: call.name, arguments: '' } }] } }],
+    });
+    const half = Math.ceil(args.length / 2);
+    sseData(res, {
+      choices: [{ delta: { tool_calls: [{ index: i, function: { arguments: args.slice(0, half) } }] } }],
+    });
+    sseData(res, {
+      choices: [{ delta: { tool_calls: [{ index: i, function: { arguments: args.slice(half) } }] } }],
+    });
+  });
+  sseData(res, { choices: [{ delta: {}, finish_reason: 'tool_calls' }], usage: { total_tokens: 11 } });
+  res.write('data: [DONE]\n\n');
+  res.end();
+}
+
+function sendTextStream(res, text) {
+  sseHead(res);
+  const mid = Math.max(1, Math.floor(text.length / 2));
+  sseData(res, { choices: [{ delta: { content: text.slice(0, mid) } }] });
+  sseData(res, { choices: [{ delta: { content: text.slice(mid) } }] });
+  sseData(res, { choices: [{ delta: {}, finish_reason: 'stop' }], usage: { total_tokens: 13 } });
+  res.write('data: [DONE]\n\n');
+  res.end();
+}
 
 const mock = http.createServer((req, res) => {
+  if (req.method !== 'POST') {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ ok: true, from: 'mock' }));
+    return;
+  }
   let body = '';
   req.on('data', (chunk) => {
     body += chunk;
@@ -40,18 +84,75 @@ const mock = http.createServer((req, res) => {
     } catch {
       lastPayload = null;
     }
-    res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
+    payloadLog.push(lastPayload);
+
+    const msgs = Array.isArray(lastPayload?.messages) ? lastPayload.messages : [];
+    const lastMsg = msgs[msgs.length - 1] ?? {};
+    const hasTools = Array.isArray(lastPayload?.tools);
+
+    if (mockMode === 'tools_unsupported' && hasTools) {
+      res.writeHead(400, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: { message: 'tools are not supported by this model' } }));
+      return;
+    }
+
+    if (hasTools && lastMsg.role === 'user') {
+      const content = String(lastMsg.content ?? '');
+      if (content.includes('USE_CALC')) {
+        sendToolCalls(res, [{ id: 'call_calc', name: 'calculate', arguments: { expression: '(2+3)^2 * sqrt(16)' } }]);
+        return;
+      }
+      if (content.includes('USE_MULTI')) {
+        sendToolCalls(res, [
+          { id: 'call_pow', name: 'calculate', arguments: { expression: '2^10' } },
+          { id: 'call_time', name: 'current_time', arguments: { timezone: 'America/Sao_Paulo' } },
+        ]);
+        return;
+      }
+      if (content.includes('USE_JS')) {
+        sendToolCalls(res, [
+          {
+            id: 'call_js',
+            name: 'run_javascript',
+            arguments: { code: 'const n=[1,2,3];\nconsole.log(n.map(x=>x*2).join(","));\nn.length' },
+          },
+        ]);
+        return;
+      }
+      if (content.includes('USE_PRIV')) {
+        sendToolCalls(res, [
+          { id: 'call_priv', name: 'http_request', arguments: { url: `http://127.0.0.1:${mock.address().port}/v1/health` } },
+        ]);
+        return;
+      }
+      if (content.includes('USE_BADJSON')) {
+        sseHead(res);
+        sseData(res, {
+          choices: [{ delta: { tool_calls: [{ index: 0, id: 'call_bad', type: 'function', function: { name: 'calculate', arguments: '{"expression":' } }] } }],
+        });
+        sseData(res, { choices: [{ delta: {}, finish_reason: 'tool_calls' }] });
+        res.write('data: [DONE]\n\n');
+        res.end();
+        return;
+      }
+    }
+
+    if (hasTools && lastMsg.role === 'tool') {
+      const toolContents = msgs.filter((m) => m.role === 'tool').map((m) => m.content);
+      sendTextStream(res, `FEITO: ${toolContents.join(' || ')}`);
+      return;
+    }
+
+    sseHead(res);
     const parts = ['Olá', ' mundo', '!'];
     let index = 0;
     const tick = () => {
       if (index < parts.length) {
-        res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: parts[index] } }] })}\n\n`);
+        sseData(res, { choices: [{ delta: { content: parts[index] } }] });
         index += 1;
         setTimeout(tick, 5);
       } else {
-        res.write(
-          `data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }], usage: { total_tokens: 7 } })}\n\n`,
-        );
+        sseData(res, { choices: [{ delta: {}, finish_reason: 'stop' }], usage: { total_tokens: 7 } });
         res.write('data: [DONE]\n\n');
         res.end();
       }
@@ -133,6 +234,10 @@ async function postChat(base, body) {
     contentType: response.headers.get('content-type') || '',
     text,
     events: parseEvents(text),
+    finalText: parseEvents(text)
+      .filter((e) => e.type === 'delta')
+      .map((e) => e.text)
+      .join(''),
   };
 }
 
@@ -154,10 +259,16 @@ try {
   check('GET /api/health responde ok', healthRes.status === 200 && health.ok === true);
   check('health reporta provedor configurado via env', health.configured === true && health.envKeyPresent === true);
   check('health expõe modelo/base sem vazar a chave', health.provider?.model === 'mock-model' && !JSON.stringify(health).includes('test-key-123'));
+  check(
+    'health lista as ferramentas disponíveis',
+    Array.isArray(health.tools) &&
+      ['web_search', 'http_request', 'run_javascript', 'calculate', 'current_time'].every((n) => health.tools.includes(n)),
+    JSON.stringify(health.tools),
+  );
 
   // 2. streaming com chave de ambiente
   const r1 = await postChat(app.url, { messages: [{ role: 'user', content: 'diga oi' }] });
-  const text1 = r1.events.filter((e) => e.type === 'delta').map((e) => e.text).join('');
+  const text1 = r1.finalText;
   check('POST /api/chat responde SSE', r1.status === 200 && r1.contentType.includes('text/event-stream'));
   check('streaming entrega os deltas em ordem', text1 === 'Olá mundo!', `recebido="${text1}"`);
   check('evento done é enviado no fim', r1.events.some((e) => e.type === 'done'));
@@ -176,6 +287,13 @@ try {
     'histórico do usuário é repassado',
     lastPayload?.messages?.[1]?.role === 'user' && lastPayload?.messages?.[1]?.content === 'diga oi',
   );
+  check(
+    'pedido ao provedor inclui as definições das ferramentas',
+    Array.isArray(lastPayload?.tools) &&
+      lastPayload.tools.every((t) => t.type === 'function' && t.function?.name) &&
+      lastPayload.tools.some((t) => t.function.name === 'web_search') &&
+      lastPayload.tools.some((t) => t.function.name === 'run_javascript'),
+  );
 
   // 4. configurações do painel sobrepõem env
   const r2 = await postChat(app.url, {
@@ -188,8 +306,7 @@ try {
       temperature: 0.2,
     },
   });
-  const text2 = r2.events.filter((e) => e.type === 'delta').map((e) => e.text).join('');
-  check('conversa com configurações do painel funciona', text2 === 'Olá mundo!');
+  check('conversa com configurações do painel funciona', r2.finalText === 'Olá mundo!');
   check('chave do painel prevalece sobre a env', lastAuth === 'Bearer client-key-999', `auth=${lastAuth}`);
   check('modelo do painel prevalece', lastPayload?.model === 'modelo-do-painel');
   check('persona do painel prevalece', lastPayload?.messages?.[0]?.content === 'PERSONA PERSONALIZADA DO DONO');
@@ -244,7 +361,126 @@ try {
   const r6 = await postChat(app.url, { messages: [] });
   check('mensagens vazias retornam 400', r6.status === 400);
 
-  // 9. front-end compilado e fallback SPA
+  // 9. loop de ferramentas: cálculo
+  payloadLog.length = 0;
+  const rToolCalc = await postChat(app.url, { messages: [{ role: 'user', content: 'USE_CALC por favor' }] });
+  const calcCall = rToolCalc.events.find((e) => e.type === 'tool_call' && e.name === 'calculate');
+  check(
+    'tool_call emitido com nome e argumentos',
+    Boolean(calcCall) && calcCall.args?.expression === '(2+3)^2 * sqrt(16)',
+    JSON.stringify(rToolCalc.events.filter((e) => e.type === 'tool_call')),
+  );
+  const calcResult = rToolCalc.events.find((e) => e.type === 'tool_result' && e.name === 'calculate');
+  check('tool_result ok com resumo', Boolean(calcResult) && calcResult.ok === true && calcResult.id === 'call_calc', JSON.stringify(calcResult));
+  check('resposta final incorpora o resultado da ferramenta', /FEITO:.*=\s*100\b/.test(rToolCalc.finalText), rToolCalc.finalText);
+  check(
+    'evento done reporta ferramentas usadas',
+    (rToolCalc.events.find((e) => e.type === 'done')?.tools ?? []).includes('calculate'),
+  );
+  const secondRequest = payloadLog[1];
+  const assistantWithCalls = (secondRequest?.messages ?? []).find(
+    (m) => m.role === 'assistant' && Array.isArray(m.tool_calls),
+  );
+  check(
+    'mensagem assistant com tool_calls é reenviada ao provedor',
+    Boolean(assistantWithCalls) && assistantWithCalls.tool_calls[0]?.function?.name === 'calculate',
+    JSON.stringify(secondRequest?.messages?.map((m) => m.role)),
+  );
+  const toolMessage = (secondRequest?.messages ?? []).find((m) => m.role === 'tool');
+  check(
+    'resultado da ferramenta volta como mensagem role=tool',
+    Boolean(toolMessage) && toolMessage.tool_call_id === 'call_calc' && /100/.test(toolMessage.content),
+    JSON.stringify(toolMessage),
+  );
+
+  // 10. várias ferramentas na mesma rodada
+  payloadLog.length = 0;
+  const rMulti = await postChat(app.url, { messages: [{ role: 'user', content: 'USE_MULTI agora' }] });
+  const multiResults = rMulti.events.filter((e) => e.type === 'tool_result');
+  check(
+    'duas ferramentas executadas na mesma rodada',
+    multiResults.length === 2 &&
+      multiResults[0].name === 'calculate' &&
+      multiResults[1].name === 'current_time' &&
+      multiResults.every((r) => r.ok === true),
+    JSON.stringify(multiResults),
+  );
+  check('saída das duas ferramentas chega na resposta', /1024/.test(rMulti.finalText) && /UTC:/.test(rMulti.finalText), rMulti.finalText);
+
+  // 11. execução de JavaScript
+  const rJs = await postChat(app.url, { messages: [{ role: 'user', content: 'USE_JS' }] });
+  check('run_javascript devolve console.log e valor final', /2,4,6/.test(rJs.finalText) && /=> 3/.test(rJs.finalText), rJs.finalText);
+
+  // 12. chamada HTTP real (servidor local) pela ferramenta
+  const rHttp = await postChat(app.url, { messages: [{ role: 'user', content: 'USE_PRIV' }] });
+  const httpResult = rHttp.events.find((e) => e.type === 'tool_result' && e.name === 'http_request');
+  check('http_request faz a requisição e devolve o corpo', Boolean(httpResult) && httpResult.ok === true && /HTTP 200/.test(rHttp.finalText), rHttp.finalText);
+
+  // 13. argumentos malformados não derrubam o loop
+  const rBad = await postChat(app.url, { messages: [{ role: 'user', content: 'USE_BADJSON' }] });
+  const badResult = rBad.events.find((e) => e.type === 'tool_result');
+  check(
+    'argumentos malformados viram erro de ferramenta e a conversa continua',
+    Boolean(badResult) && badResult.ok === false && /JSON/.test(badResult.summary) && /FEITO:/.test(rBad.finalText),
+    JSON.stringify(badResult),
+  );
+
+  // 14. provedor sem suporte a ferramentas: repete sem tools
+  payloadLog.length = 0;
+  mockMode = 'tools_unsupported';
+  const rNoSupport = await postChat(app.url, { messages: [{ role: 'user', content: 'oi sem tool calling' }] });
+  mockMode = 'stream';
+  check(
+    'provedor sem function calling: nova tentativa sem ferramentas e resposta normal',
+    rNoSupport.finalText === 'Olá mundo!' &&
+      payloadLog.length === 2 &&
+      Array.isArray(payloadLog[0]?.tools) &&
+      payloadLog[1]?.tools === undefined,
+    `payloads=${payloadLog.length} tools=${JSON.stringify(payloadLog.map((p) => Array.isArray(p?.tools)))}`,
+  );
+
+  // 15. desligar ferramentas nas configurações
+  payloadLog.length = 0;
+  await postChat(app.url, {
+    messages: [{ role: 'user', content: 'oi desligado' }],
+    settings: { tools: false },
+  });
+  check('tools:false não envia ferramentas ao provedor', payloadLog[0]?.tools === undefined);
+
+  // 16. ferramentas diretas: bloqueios e busca web sem rede externa
+  delete process.env.ALLOW_PRIVATE_UPSTREAM;
+  delete process.env.TAVILY_API_KEY;
+  delete process.env.SEARCH_API_KEY;
+  delete process.env.BRAVE_SEARCH_API_KEY;
+  const toolsMod = await import('../tools.js');
+  const calcUnit = await toolsMod.executeTool('calculate', { expression: '2+3*4' });
+  check('calculate (direto) devolve 14', calcUnit.ok === true && /=\s*14\b/.test(calcUnit.content), calcUnit.content);
+  const badExpr = await toolsMod.executeTool('calculate', { expression: 'process.exit(1)' });
+  check('calculate recusa expressão não matemática', badExpr.ok === false, badExpr.content);
+  const blockedPrivate = await toolsMod.executeTool('http_request', { url: 'http://127.0.0.1:3000/' });
+  check('http_request bloqueia endereço privado por padrão', blockedPrivate.ok === false && /privados/.test(blockedPrivate.content), blockedPrivate.content);
+  const badScheme = await toolsMod.executeTool('http_request', { url: 'file:///etc/passwd' });
+  check('http_request recusa esquema não http', badScheme.ok === false, badScheme.content);
+
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async () =>
+    new Response(
+      `<html><body><a class="result__a" href="https://duckduckgo.com/l/?uddg=${encodeURIComponent('https://exemplo.com/a')}">Exemplo A</a><a class="result__snippet">Resumo A</a><a class="result__a" href="https://exemplo.com/b">Exemplo B</a></body></html>`,
+      { status: 200, headers: { 'content-type': 'text/html' } },
+    );
+  let searchUnit;
+  try {
+    searchUnit = await toolsMod.executeTool('web_search', { query: 'teste' });
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+  check(
+    'web_search extrai título, URL e trecho do DuckDuckGo',
+    searchUnit.ok === true && /Exemplo A/.test(searchUnit.content) && /https:\/\/exemplo\.com\/a/.test(searchUnit.content) && /Resumo A/.test(searchUnit.content),
+    searchUnit.content,
+  );
+
+  // 17. front-end compilado e fallback SPA
   const indexFile = path.join(root, 'dist', 'index.html');
   if (fs.existsSync(indexFile)) {
     const rootRes = await fetch(`${app.url}/`);

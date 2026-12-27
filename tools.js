@@ -183,7 +183,13 @@ function cleanDuckUrl(href) {
   try {
     const u = new URL(href, 'https://duckduckgo.com');
     const uddg = u.searchParams.get('uddg');
-    if (uddg) return decodeURIComponent(uddg);
+    if (uddg) {
+      try {
+        return decodeURIComponent(uddg);
+      } catch {
+        return uddg;
+      }
+    }
     return u.toString();
   } catch {
     return href;
