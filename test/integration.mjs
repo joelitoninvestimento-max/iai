@@ -22,6 +22,7 @@ function check(name, condition, extra = '') {
 let lastPayload = null;
 let lastAuth = null;
 let mockMode = 'stream';
+let freeLimitCount = 0;
 const payloadLog = [];
 
 function sseHead(res) {
@@ -85,6 +86,21 @@ const mock = http.createServer((req, res) => {
       lastPayload = null;
     }
     payloadLog.push(lastPayload);
+
+    if (mockMode === 'free_limit_once' && freeLimitCount === 0) {
+      freeLimitCount += 1;
+      res.writeHead(402, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          error: {
+            code: 'FREE_LIMIT',
+            message:
+              'Free limit reached: 1 reply every 45 seconds per network. Retry after 1s, or get unlimited replies with an API key.',
+          },
+        }),
+      );
+      return;
+    }
 
     const msgs = Array.isArray(lastPayload?.messages) ? lastPayload.messages : [];
     const lastMsg = msgs[msgs.length - 1] ?? {};
@@ -178,6 +194,9 @@ function startApp(extraEnv) {
         OPENAI_API_KEY: '',
         LLM_BASE_URL: '',
         LLM_MODEL: '',
+        LLM_FREE_BASE_URL: '',
+        LLM_FREE_MODEL: '',
+        LLM_FREE_DISABLE: '',
         ...extraEnv,
       },
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -342,20 +361,44 @@ try {
     JSON.stringify(errEvent4),
   );
 
-  // 7. sem chave nenhuma: erro claro (e sem chamar o provedor)
-  const appNoKey = await startApp({});
+  // 7. sem chave: usa automaticamente o provedor público gratuito
+  const appNoKey = await startApp({ LLM_FREE_BASE_URL: mockBase, LLM_FREE_MODEL: 'free-mock' });
   servers.push(appNoKey.child);
   const healthNoKey = await (await fetch(`${appNoKey.url}/api/health`)).json();
-  check('health reporta não configurado sem chave', healthNoKey.configured === false);
-  lastPayload = null;
-  const r5 = await postChat(appNoKey.url, { messages: [{ role: 'user', content: 'oi' }] });
-  const errEvent5 = r5.events.find((e) => e.type === 'error');
   check(
-    'sem chave retorna erro orientando a configurar',
-    Boolean(errEvent5) && errEvent5.code === 'missing_key' && /LLM_API_KEY/.test(errEvent5.message),
-    JSON.stringify(errEvent5),
+    'health sem chave reporta modo gratuito',
+    healthNoKey.configured === true && healthNoKey.freeMode === true && healthNoKey.provider?.model === 'free-mock',
+    JSON.stringify(healthNoKey),
   );
-  check('sem chave não chama o provedor', lastPayload === null);
+  lastPayload = null;
+  lastAuth = null;
+  const r5 = await postChat(appNoKey.url, { messages: [{ role: 'user', content: 'oi' }] });
+  check('sem chave responde usando o provedor gratuito', r5.finalText === 'Olá mundo!', r5.finalText);
+  check('provedor gratuito não recebe Authorization', lastAuth === null, `auth=${lastAuth}`);
+  check('modelo do provedor gratuito é usado', lastPayload?.model === 'free-mock');
+  check(
+    'ferramentas continuam disponíveis no modo gratuito',
+    Array.isArray(lastPayload?.tools) && lastPayload.tools.length === 5,
+    JSON.stringify(lastPayload?.tools?.length),
+  );
+
+  // 7b. limite gratuito (HTTP 402 FREE_LIMIT): espera e tenta de novo automaticamente
+  mockMode = 'free_limit_once';
+  freeLimitCount = 0;
+  const rFreeLimit = await postChat(appNoKey.url, { messages: [{ role: 'user', content: 'oi limite' }] });
+  mockMode = 'stream';
+  const noticeEvent = rFreeLimit.events.find((e) => e.type === 'notice');
+  check(
+    'limite gratuito emite aviso de espera automática',
+    Boolean(noticeEvent) && /\d+s/.test(noticeEvent.text),
+    JSON.stringify(noticeEvent),
+  );
+  check(
+    'após esperar, a resposta chega sem erro',
+    rFreeLimit.finalText === 'Olá mundo!' && !rFreeLimit.events.some((e) => e.type === 'error'),
+    JSON.stringify(rFreeLimit.events),
+  );
+  check('limite gratuito fez duas tentativas no provedor', freeLimitCount === 1, `count=${freeLimitCount}`);
 
   // 8. validações de entrada
   const r6 = await postChat(app.url, { messages: [] });
