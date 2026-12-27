@@ -59,7 +59,7 @@ const mock = http.createServer((req, res) => {
     tick();
   });
 });
-await new Promise((resolve) => mock.listen(0, '127.0.0.1', resolve));
+await new Promise((resolve) => mock.listen(0, '0.0.0.0', resolve));
 const mockPort = mock.address().port;
 const mockBase = `http://127.0.0.1:${mockPort}/v1`;
 
